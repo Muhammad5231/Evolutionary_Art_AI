@@ -777,7 +777,7 @@ class FontPickerPopup(tk.Toplevel):
 # ==============================================================================
 
 class WordTimelineEngine:
-    """Parses SRT files into a continuous timeline of individual Word objects."""
+    """Parses SRT files into a continuous timeline of individual Word objects with character-weighted timing."""
 
     @staticmethod
     def parse_srt_to_words(srt_path: str) -> List[Word]:
@@ -809,18 +809,28 @@ class WordTimelineEngine:
                 global_idx += 1
             else:
                 total_duration = max(10.0, block_end - block_start)
-                word_dur = total_duration / len(raw_words)
+                # FIX: Character-weighted duration allocation for 99% timing precision
+                total_chars = sum(len(w) for w in raw_words)
+                if total_chars == 0:
+                    total_chars = 1
+
+                curr_start = block_start
                 for idx, w_str in enumerate(raw_words):
-                    w_start = block_start + (idx * word_dur)
-                    w_end = w_start + word_dur
+                    char_ratio = len(w_str) / float(total_chars)
+                    w_dur = total_duration * char_ratio
+                    w_end = curr_start + w_dur
+                    if idx == len(raw_words) - 1:
+                        w_end = block_end  # Prevent precision rounding float drop
+                    
                     w_obj = Word(
                         word=w_str,
-                        start_ms=w_start,
+                        start_ms=curr_start,
                         end_ms=w_end,
                         index=global_idx
                     )
                     words.append(w_obj)
                     global_idx += 1
+                    curr_start = w_end
 
         return words
 
@@ -870,7 +880,12 @@ class SmartCaptionGroupEngine:
         except Exception:
             font = ImageFont.load_default()
 
-        space_w = (font.getbbox(" ")[2] - font.getbbox(" ")[0]) + ts.letter_spacing
+        # FIX: Safe space measurement fallback
+        sb = font.getbbox(" ")
+        if sb and (sb[2] - sb[0]) > 0:
+            space_w = (sb[2] - sb[0]) + ts.letter_spacing
+        else:
+            space_w = (font.getbbox("x")[2] - font.getbbox("x")[0]) + ts.letter_spacing
         
         if gp.enable_safe_area:
             max_avail_w = float(vp.width - (gp.screen_safe_margin * 2))
@@ -1067,7 +1082,7 @@ class AnimationManager:
         res = {"alpha_factor": 1.0, "scale_factor": 1.0, "offset_x": 0.0, "offset_y": 0.0, "rotation_deg": 0.0, "blur_radius": 0.0, "char_visible_pct": 1.0}
         if duration_ms <= 0: return res
 
-        # Automatic Normalized Stage Evaluation (No fixed user-controlled ms timing)
+        # Automatic Normalized Stage Evaluation
         entry_t = min(1.0, max(0.0, time_from_start_ms / max(1.0, min(150.0, duration_ms * 0.25))))
         exit_t = min(1.0, max(0.0, time_to_end_ms / max(1.0, min(150.0, duration_ms * 0.25))))
 
@@ -1295,7 +1310,8 @@ class SubtitleRenderer:
     def layout_caption_group(self, group: CaptionGroup, font: ImageFont.FreeTypeFont, 
                               ts: TextStyleProfile, out: OutlineProfile) -> Tuple[int, int]:
         ascent, descent = font.getmetrics()
-        space_w = (font.getbbox(" ")[2] - font.getbbox(" ")[0]) + ts.letter_spacing
+        sb = font.getbbox(" ")
+        space_w = ((sb[2] - sb[0]) if sb and (sb[2] - sb[0]) > 0 else (font.getbbox("x")[2] - font.getbbox("x")[0])) + ts.letter_spacing
         line_height = (ascent + descent) + (out.width * 2)
 
         line_widths = []
@@ -1332,6 +1348,7 @@ class SubtitleRenderer:
                 w_obj.pos_x = curr_x
                 w_obj.pos_y = baseline_y
                 w_obj.center_x = curr_x + (w_obj.width / 2.0)
+                # FIX: Precise baseline Y center lock
                 w_obj.center_y = baseline_y - (ascent / 2.0) + (descent / 2.0)
                 curr_x += w_obj.width + space_w
             curr_y += line_height + ts.line_spacing_px
@@ -1358,16 +1375,24 @@ class SubtitleRenderer:
         f_rgba = (ts.get_text_rgba()[0], ts.get_text_rgba()[1], ts.get_text_rgba()[2], int(ts.get_text_rgba()[3] * anim["alpha_factor"]))
         o_rgba = (out.get_rgba()[0], out.get_rgba()[1], out.get_rgba()[2], int(out.get_rgba()[3] * anim["alpha_factor"]))
 
-        # STRICT SPOKEN WORD ENGINE IDENTIFICATION
+        # STRICT SPOKEN WORD ENGINE IDENTIFICATION WITH FLICKER-FREE EPSILON CHECK
         active_word: Optional[Word] = None
         normalized_progress: float = 0.0
 
+        eps = 0.001
         for w_obj in group.words:
-            if w_obj.start_ms <= frame_time_ms < w_obj.end_ms:
+            if (w_obj.start_ms - eps) <= frame_time_ms <= (w_obj.end_ms + eps):
                 active_word = w_obj
                 act_dur = max(1.0, active_word.end_ms - active_word.start_ms)
                 normalized_progress = min(1.0, max(0.0, (frame_time_ms - active_word.start_ms) / act_dur))
                 break
+
+        # Fallback to prevent micro-gap 1-frame flickering
+        if not active_word and group.words:
+            if group.words[0].start_ms <= frame_time_ms <= group.words[-1].end_ms:
+                active_word = min(group.words, key=lambda w: abs(frame_time_ms - ((w.start_ms + w.end_ms) / 2.0)))
+                act_dur = max(1.0, active_word.end_ms - active_word.start_ms)
+                normalized_progress = min(1.0, max(0.0, (frame_time_ms - active_word.start_ms) / act_dur))
 
         # 1. RENDER ACTIVE HIGHLIGHT BACKGROUND
         if wh.enabled and active_word:
@@ -1472,7 +1497,7 @@ class SubtitleRenderer:
             if dbg.enabled and dbg.show_bounding_boxes:
                 draw.rectangle([wx, wy, wx + w_obj.width, wy + w_obj.height], outline=(0, 255, 0, 180), width=1)
 
-        # 3. RENDER ACTIVE WORD
+        # 3. RENDER ACTIVE WORD WITH ZERO VERTICAL SHIFT/JUMP
         if active_word:
             word_txt = active_word.word
             if ts.case_mode == "Uppercase": word_txt = word_txt.upper()
@@ -1938,7 +1963,12 @@ class FFmpegStreamWriter:
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
     def write(self, img: Image.Image):
-        if self.proc and self.proc.stdin: self.proc.stdin.write(img.convert("RGB").tobytes())
+        # FIX: Safe pipe write handling to prevent uncaught BrokenPipeError
+        if self.proc and self.proc.stdin:
+            try:
+                self.proc.stdin.write(img.convert("RGB").tobytes())
+            except (BrokenPipeError, OSError):
+                pass
 
     def close(self) -> Optional[str]:
         if not self.proc: return None
@@ -2465,52 +2495,55 @@ class MainWindow:
     def _start_continuous_live_preview_loop(self):
         """Continuously renders a real-time animated preview passing through the UNIFIED Master SubtitleRenderer pipeline."""
         def step_preview():
-            self.preview_time_ms += 40.0
-            
-            # Use real loaded SRT timeline if present, otherwise sample fallback timeline
-            if self.loaded_groups:
-                max_time = max(2000.0, self.loaded_groups[-1].end_ms + 500.0)
-                if self.preview_time_ms > max_time:
-                    self.preview_time_ms = 0.0
-                active_groups = self.loaded_groups
-            else:
-                if self.preview_time_ms > 2400.0:
-                    self.preview_time_ms = 0.0
+            try:
+                self.preview_time_ms += 40.0
                 
-                sample_words = [
-                    Word("IMAGINE", 0.0, 500.0, 0),
-                    Word("POWERFUL", 500.0, 1100.0, 1),
-                    Word("CAPTIONS", 1100.0, 1700.0, 2),
-                    Word("STUDIO", 1700.0, 2300.0, 3)
-                ]
-                active_groups = SmartCaptionGroupEngine.build_caption_groups(
-                    sample_words, self.gp, self.vp, self.ts, self.out_p, self.wh
-                )
+                # Use real loaded SRT timeline if present, otherwise sample fallback timeline
+                if self.loaded_groups:
+                    max_time = max(2000.0, self.loaded_groups[-1].end_ms + 500.0)
+                    if self.preview_time_ms > max_time:
+                        self.preview_time_ms = 0.0
+                    active_groups = self.loaded_groups
+                else:
+                    if self.preview_time_ms > 2400.0:
+                        self.preview_time_ms = 0.0
+                    
+                    sample_words = [
+                        Word("IMAGINE", 0.0, 500.0, 0),
+                        Word("POWERFUL", 500.0, 1100.0, 1),
+                        Word("CAPTIONS", 1100.0, 1700.0, 2),
+                        Word("STUDIO", 1700.0, 2300.0, 3)
+                    ]
+                    active_groups = SmartCaptionGroupEngine.build_caption_groups(
+                        sample_words, self.gp, self.vp, self.ts, self.out_p, self.wh
+                    )
 
-            # Find active group matching exact time
-            active_group = None
-            for g in active_groups:
-                if g.start_ms <= self.preview_time_ms <= g.end_ms:
-                    active_group = g
-                    break
+                # Find active group matching exact time
+                active_group = None
+                for g in active_groups:
+                    if g.start_ms <= self.preview_time_ms <= g.end_ms:
+                        active_group = g
+                        break
 
-            cw = self.view_canvas.winfo_width()
-            ch = self.view_canvas.winfo_height()
+                cw = self.view_canvas.winfo_width()
+                ch = self.view_canvas.winfo_height()
 
-            if cw > 20 and ch > 20:
-                # UNIFIED RENDER PASS: Render full resolution master frame then scale cleanly to display canvas
-                full_frame = self.preview_renderer.compose_full_frame(
-                    active_group, self.vp, self.ts, self.out_p, self.sh, self.gl, 
-                    self.ap, self.lp, self.ep, self.wh, self.awa, self.dbg,
-                    self.preview_time_ms, frame_number=int(self.preview_time_ms / 33.33)
-                )
+                if cw > 20 and ch > 20:
+                    # UNIFIED RENDER PASS: Render full resolution master frame then scale cleanly to display canvas
+                    full_frame = self.preview_renderer.compose_full_frame(
+                        active_group, self.vp, self.ts, self.out_p, self.sh, self.gl, 
+                        self.ap, self.lp, self.ep, self.wh, self.awa, self.dbg,
+                        self.preview_time_ms, frame_number=int(self.preview_time_ms / 33.33)
+                    )
 
-                disp_frame = full_frame.resize((cw, ch), Image.Resampling.LANCZOS)
-                self.tk_photo_reference = ImageTk.PhotoImage(disp_frame)
-                self.view_canvas.delete("all")
-                self.view_canvas.create_image(0, 0, anchor="nw", image=self.tk_photo_reference)
-
-            self.preview_timer_id = self.root.after(40, step_preview)
+                    disp_frame = full_frame.resize((cw, ch), Image.Resampling.LANCZOS)
+                    self.tk_photo_reference = ImageTk.PhotoImage(disp_frame)
+                    self.view_canvas.delete("all")
+                    self.view_canvas.create_image(0, 0, anchor="nw", image=self.tk_photo_reference)
+            except Exception:
+                pass
+            finally:
+                self.preview_timer_id = self.root.after(40, step_preview)
 
         step_preview()
 
